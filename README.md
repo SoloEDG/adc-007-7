@@ -6,6 +6,12 @@
 * Python标准库 **CPU真实数值训练**：8维输入、12维tanh隐藏层、标量线性输出、均方损失与一次同步SGD。每个微批次真实前向/反向，所有微批次使用同一版本参数，以实际全局样本数归一；最后才更新参数。含唯一sample ID、原序输出、完整梯度、更新参数、末批分组。原 `train_step` 是顺序执行，不提供通信、检查点迁移、GPU或跨步异步训练。
 * 新增独立的 **两阶段交错数值训练入口** `native/pipeline.py`：阶段0和阶段1按微批交错执行真实前向/反向，最多两个微批的激活在途，所有事件标记同一参数版本；全部反向贡献完成后只更新一次。返回事件轨迹、样本输出、全量梯度和更新参数。执行仍是单进程CPU事件顺序，不是物理并行或跨训练步异步更新；它与前向耗时模拟互不驱动。
 
+新增独立的 **参数可运行边界审计入口** `native/bounds.py`：为一组参数声明逐分量 `[lower, upper]` 可运行区间，`bounded_step` 把一次同步 SGD 的未裁剪提议与最终提交分开——提议越界时按分量裁剪后提交，返回 `bound_clipped`、`bound_touching`、`clipped_indices` 与 `status`（`committed`/`bound_limited`）。`bounded_run` 连续执行多步，每步只接收上一步的提交参数，并为每步给出参数 SHA256、样本账本 SHA256、裁剪/触边标志与损失，可用 `bound_persistence` 复查哪些参数在第几步起持续保持在边界上。
+
+* 初始参数必须先落在声明区间内，否则抛 `BoundViolation`（报告给出越界分量下标），不会先裁剪再静默开始。
+* 数值失败（损失/输出/梯度/更新非有限）抛 `NumericalFailure`，绝不通过裁剪“救回”为一次提交；`bounded_run` 将其记为 `numerical_failure`，保留上一步提交参数与样本账本不变。`bound_limited` 与 `numerical_failure`、以及“裁剪但状态未改变”的 `stalled_steps` 三者分别报告。
+* 样本账本固定为输入顺序的 sample ID，和执行时的微批分段无关；`bounded_run` 每次都会校验，分段改变不会改变已提交状态或账本，也不会让参数越界。
+
 ## 运行
 
 环境：Python 3.9+（无需numpy/GPU）；Node 22+。本次验证环境见生成JSON。
@@ -25,11 +31,14 @@ npm run build
 
 `npm run benchmark:pipeline`更新`public/pipeline-benchmark.json`，独立记录交错数值执行和原同步训练在同一输入上的重复墙钟、分轮`tracemalloc`分配峰值，以及对独立整批参考的输出、梯度、参数误差。事件记录含微批编号、阶段、前反向和参数版本。页面另有只读卡片展示这份命令快照；模拟控件不会重新执行数值训练。`tracemalloc`不是进程RSS或显存；该入口不能证明跨设备吞吐。
 
+`npm run benchmark:bounds`更新`public/bounds-report.json`，同时覆盖：边界内正常提交、恰好触边（不裁剪）、越界提议被裁剪后提交、初始状态已越界而拒绝、极端样本导致的数值失败（拒绝且状态不变），以及同一输入按多种微批分段时提交状态与样本账本一致。页面另有独立只读卡片展示逐步状态、裁剪计数与持续触边参数；模拟控件不会重新执行该报告。报告为确定性算术快照，不含墙钟或内存测量。
+
 独立整批标量参考使用独立前向循环、按列归约梯度；测试还用中心差分检查每个参数梯度。正常、非整除尾批、单样本、不同微批大小、重复ID、非法维度/非有限输入、样本重排和20步更新均覆盖。有限输入仍可能导致算术溢出；原生内核检测非有限输出/梯度/更新并拒绝返回，基准禁止写入NaN/Infinity。模拟时间或派生指标超出浮点表示范围也明确拒绝。新增可手算的tanh(0)梯度与全局均值归一化测试。基准最大绝对误差门槛1e-12适用于内置小规模float64负载；不宣称普遍数值误差保证。
 
 ```sh
 python3 native/benchmark.py --samples 1025 --microbatch 64 --repeat 7 --output /tmp/adc007-large.json
 python3 native/pipeline_benchmark.py --samples 1025 --microbatch 64 --repeat 7 --output /tmp/adc007-pipeline-large.json
+python3 native/bounds_benchmark.py --samples 1025 --microbatch 64 --steps 20 --margin 0.001 --output /tmp/adc007-bounds-large.json
 ```
 
 每轮从相同参数重做一个训练步；预热一次，墙钟`perf_counter_ns`重复7次并保留原值。另做7次`tracemalloc`测内核新增Python分配峰值，不把内存跟踪开销混入墙钟。该值包含返回输出/梯度/参数与sample ID分组，不含预先生成的输入、初始参数、解释器及进程RSS。它不是显存，也不能代表仅激活内存。固定种子保证数据一致，不保证不同机器墙钟一致；基准不是GPU性能。所有候选题仍须逐题建立真实预算和独立P5/P6验收。

@@ -2,6 +2,9 @@
 import math
 import random
 
+class NumericalFailure(ValueError):
+    """Finite inputs produced a nonfinite loss, output, gradient or update."""
+
 def initialize(inputs=8, hidden=12, seed=7):
     if any(type(n) is not int or n <= 0 for n in (inputs, hidden)):
         raise ValueError('positive integer dimensions required')
@@ -34,10 +37,28 @@ def checked_result(result):
     if not math.isfinite(result['loss']) or any(
         not math.isfinite(v) for key in ('outputs','gradients','parameters') for v in result[key]
     ):
-        raise ValueError('nonfinite training result: input magnitude or update overflow')
+        raise NumericalFailure('nonfinite training result: input magnitude or update overflow')
     return result
 
+def projected(draft, limits):
+    """Clip candidate SGD parameters to declared bounds; report which components were clipped."""
+    if len(draft) != len(limits):
+        raise ValueError('parameter bounds must match parameter length')
+    for lo, hi in limits:
+        if not (math.isfinite(lo) and math.isfinite(hi) and lo <= hi):
+            raise ValueError('parameter bounds must be finite lower <= upper intervals')
+    clipped = [False]*len(draft)
+    values = []
+    for index, (value, (lo, hi)) in enumerate(zip(draft, limits)):
+        if value < lo:
+            clipped[index] = True; value = lo
+        elif value > hi:
+            clipped[index] = True; value = hi
+        values.append(value)
+    return values, clipped
+
 def train_step(p, data, microbatch=16, lr=.03):
+    """One synchronous SGD step from the given parameter version; returns the trial update."""
     if type(microbatch) is not int or microbatch<=0: raise ValueError('positive integer microbatch required')
     validate(p,data,lr)
     d,h=p['inputs'],p['hidden']; w=p['values']; n=len(data)
@@ -56,9 +77,11 @@ def train_step(p, data, microbatch=16, lr=.03):
                 grad[d*h+h+j]+=dy*a[j]
                 dz=dy*w[d*h+h+j]*(1-a[j]*a[j]); grad[d*h+j]+=dz
                 for k in range(d): grad[j*d+k]+=dz*x[k]
-    return checked_result({'loss':loss,'outputs':outputs,'gradients':grad,
-            'parameters':[v-lr*g for v,g in zip(w,grad)],
-            'sample_ids':[row[0] for row in data], 'microbatches':partitions})
+    draft=[v-lr*g for v,g in zip(w,grad)]
+    # Reject nonfinite loss/outputs/gradients always; a nonfinite trial update too.
+    checked_result({'loss':loss,'outputs':outputs,'gradients':grad,'parameters':draft})
+    return {'loss':loss,'outputs':outputs,'gradients':grad,'parameters':draft,
+            'sample_ids':[row[0] for row in data], 'microbatches':partitions}
 
 def reference_step(p, data, lr=.03):
     """Independent whole-batch scalar reference, columnwise gradient reduction."""
